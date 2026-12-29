@@ -5,6 +5,8 @@ Hyprland workspace window layout — a "windows" icon in the bar with a popup
 menu: **Save Workspaces**, **Restore Workspaces**, **Close Workspaces**
 (behind a confirm step, since it bulk-closes windows).
 
+![The menu with a saved layout, and the confirmation before closing windows](preview.png)
+
 The popup also previews the saved layout — one row per workspace listing what
 runs on it — so **Restore** isn't a blind action, and it's disabled until
 something has been saved.
