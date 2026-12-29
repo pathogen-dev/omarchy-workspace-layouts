@@ -1,0 +1,146 @@
+#!/bin/bash
+
+# omarchy:summary=Reopen the apps and workspace placement saved by omarchy-workspace-layout-save
+# omarchy:args=[--dry-run]
+set -euo pipefail
+
+STATE_DIR="$HOME/.local/state/omarchy/workspace-layouts"
+FILE="$STATE_DIR/saved.json"
+SAVE="$(dirname "$(readlink -f "$0")")/omarchy-workspace-layout-save"
+
+if [[ ! -s "$FILE" ]] || [[ "$(jq 'length' "$FILE" 2>/dev/null || echo 0)" -eq 0 ]]; then
+  omarchy-notification-send -u critical "Workspace layout" "No saved layout to restore"
+  exit 1
+fi
+
+# A second click while the first restore is still opening windows would not
+# see them yet, and would open them again.
+exec 9>"$STATE_DIR/.restore.lock"
+flock -n 9 || exit 0
+
+# A Claude conversation can be cleaned up after it was saved, and resuming one
+# that's gone would just close the window. Start a new one there instead.
+saved=$(jq -c '.[]' "$FILE" | while IFS= read -r entry; do
+  transcript=$(jq -r '.transcript // empty' <<<"$entry")
+  if [[ -n "$transcript" && ! -f "$transcript" ]]; then
+    entry=$(jq -c '.argv |= .[:-2] | del(.transcript)' <<<"$entry")
+  fi
+  printf '%s\n' "$entry"
+done | jq -c -s '.')
+
+# Open only what's missing: each window already on its saved workspace uses up
+# one matching saved entry. Windows match on workspace, class and the command
+# after -e, so a terminal still matches after a cd, but one running btop
+# doesn't stand in for one running something else.
+#
+# Claude windows match on their conversation first, on any workspace, so one is
+# never opened twice. What's left matches any other Claude window on the saved
+# workspace, which is likely the same one after a /clear.
+open_now=$("$SAVE" --print)
+missing=$(jq -c --argjson open "$open_now" '
+  def command: if .transcript then .argv[:-2] else .argv end | .[(index("-e") // length):];
+  def key: [.workspace, .class, command] | tojson;
+  [.[].transcript | values] as $wanted
+  | [$open[].transcript | values] as $running
+  | [$open[] | select(.transcript == null or (.transcript | IN($wanted[]) | not))] as $others
+  | reduce (.[] | select(.transcript == null or (.transcript | IN($running[]) | not))) as $entry (
+    {left: (reduce $others[] as $w ({}; .[$w | key] += 1)), missing: []};
+    ($entry | key) as $k
+    | if (.left[$k] // 0) > 0 then .left[$k] -= 1 else .missing += [$entry] end
+  ) | .missing
+' <<<"$saved")
+
+if [[ "${1:-}" == "--dry-run" ]]; then
+  jq '.' <<<"$missing"
+  exit 0
+fi
+
+total=$(jq 'length' "$FILE")
+count=$(jq 'length' <<<"$missing")
+if [[ "$count" -eq 0 ]]; then
+  omarchy-notification-send "Workspace layout" "Everything is already open"
+  exit 0
+fi
+
+windows_of_class() {
+  hyprctl clients -j | jq --arg class "$1" '[.[] | select(.class == $class)] | length'
+}
+
+# Rules live in a Lua global so they can be switched off again: left on, they
+# would keep sending these apps to the restored workspace ever after.
+drop_rules() {
+  hyprctl eval 'for _, rule in ipairs(workspace_layout_rules or {}) do rule:set_enabled(false) end; workspace_layout_rules = nil' >/dev/null || true
+}
+
+trap drop_rules EXIT
+
+launch() {
+  local entry=$1 workspace cmd lua_cmd
+  workspace=$(jq -r '.workspace' <<<"$entry")
+  # Drop --gtk-single-instance: restoring several windows of the same app
+  # (several terminals, a specific --class, etc.) needs each one to be its
+  # own process, not relayed through one shared single-instance daemon that
+  # only honors the first launch's flags.
+  cmd=$(jq -r '.argv | map(select(startswith("--gtk-single-instance") | not)) | map(@sh) | join(" ")' <<<"$entry")
+  lua_cmd=$(jq -Rn -r --arg s "$cmd" '$s | @json')
+  hyprctl dispatch "hl.dsp.exec_cmd($lua_cmd, { workspace = \"$workspace silent\" })" >/dev/null
+  sleep 0.15
+}
+
+add_rule() {
+  local class=$1 workspace=$2 lua_class
+  lua_class=$(jq -Rn -r --arg s "$class" '$s | gsub("(?<c>[^A-Za-z0-9_-])"; "\\" + .c) | "^(" + . + ")$" | @json')
+  hyprctl eval "workspace_layout_rules = workspace_layout_rules or {}; table.insert(workspace_layout_rules, hl.window_rule({ match = { class = $lua_class }, workspace = \"$workspace silent\" }))" >/dev/null
+}
+
+# Many apps hand a launch to a copy of themselves that is already running, and
+# exit. Browsers do it even with no window open, as they stay in the
+# background. The "silent workspace" rule tied to the launched process then
+# never reaches the process that creates the window, which lands on whatever
+# workspace is active. A window rule matches on the window's class instead,
+# whichever process made it, and is dropped once the window is there.
+#
+# Such a rule can only send a class to one workspace at a time, so windows of
+# one class going to different workspaces are opened in separate rounds.
+# Terminals are left out: each is its own process, so the launch rule works.
+rounds=$(jq -c '
+  def terminal: (.class | ascii_downcase | test("ghostty|^foot|alacritty|kitty"))
+    or (.argv | index("-e") != null);
+  def ruled: (.class // "") != "" and (terminal | not);
+  (map(select(ruled)) | group_by(.class) | map(group_by(.workspace))) as $classes
+  | [range(0; [1, ($classes[] | length)] | max) as $n
+     | {ruled: [$classes[][$n] // empty | .[]]}]
+  | .[0].plain = $plain
+' --argjson plain "$(jq -c '
+  def terminal: (.class | ascii_downcase | test("ghostty|^foot|alacritty|kitty"))
+    or (.argv | index("-e") != null);
+  map(select((.class // "") == "" or terminal))' <<<"$missing")" <<<"$missing")
+
+while IFS= read -r round; do
+  unset expected
+  declare -A expected=()
+
+  while IFS=$'\t' read -r class workspace windows; do
+    expected[$class]=$(($(windows_of_class "$class") + windows))
+    add_rule "$class" "$workspace"
+  done < <(jq -r '.ruled | group_by(.class)[] | [.[0].class, .[0].workspace, length] | @tsv' <<<"$round")
+
+  while IFS= read -r entry; do
+    launch "$entry"
+  done < <(jq -c '(.plain // [])[], .ruled[]' <<<"$round")
+
+  # Keep the rules until the windows show up, 20 seconds at most.
+  deadline=$((SECONDS + 20))
+  for class in "${!expected[@]}"; do
+    while [[ "$(windows_of_class "$class")" -lt "${expected[$class]}" ]] && [[ $SECONDS -lt $deadline ]]; do
+      sleep 0.2
+    done
+  done
+  drop_rules
+done < <(jq -c '.[]' <<<"$rounds")
+
+message="Opened $count window(s)"
+if [[ "$count" -lt "$total" ]]; then
+  message+=", $((total - count)) already open"
+fi
+omarchy-notification-send "Workspace layout" "$message"

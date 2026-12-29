@@ -1,0 +1,299 @@
+#!/bin/bash
+
+# omarchy:summary=Save which apps are open on which workspaces, for omarchy-workspace-layout-restore
+# omarchy:args=[--print]
+#
+# --print writes the current layout to stdout and leaves the saved one alone;
+# Restore uses it to see what is already open.
+set -euo pipefail
+
+STATE_DIR="$HOME/.local/state/omarchy/workspace-layouts"
+OUT="$STATE_DIR/saved.json"
+PREVIOUS="$STATE_DIR/saved.previous.json"
+
+# True for a shell that is only a prompt or a `sh -c` wrapper. A shell running
+# a script file is that script, so it counts as a program.
+is_plain_shell() {
+  local -a argv
+  mapfile -d '' -t argv <"/proc/$1/cmdline" 2>/dev/null || return 1
+  [[ ${#argv[@]} -gt 0 ]] || return 1
+
+  local name=${argv[0]##*/} arg
+  case "${name#-}" in
+    bash | zsh | fish | sh | dash | ksh | tcsh | csh) ;;
+    *) return 1 ;;
+  esac
+
+  for arg in "${argv[@]:1}"; do
+    [[ "$arg" == -c ]] && return 0
+    [[ "$arg" == -* ]] || return 1
+  done
+  return 0
+}
+
+# Follow a terminal's process chain down through its shells to the first
+# program that isn't one, and no further: that program's own children are its
+# helpers, not what the user ran. Stops early where a shell has zero or
+# several children (an idle prompt, or ambiguous background jobs).
+terminal_inner_pid() {
+  local pid=$1 children
+  while true; do
+    mapfile -t children < <(pgrep -P "$pid")
+    [[ ${#children[@]} -eq 1 ]] || break
+    pid=${children[0]}
+    is_plain_shell "$pid" || break
+  done
+  echo "$pid"
+}
+
+# Claude Code keeps a record of each running process's conversation. Print the
+# session id and transcript path of the one $1 has open, or nothing if it isn't
+# Claude or has nothing to resume yet.
+claude_session() {
+  local pid=$1 config="" var record stat start id
+  while IFS= read -r -d '' var; do
+    [[ "$var" == CLAUDE_CONFIG_DIR=* ]] && config=${var#*=}
+  done 2>/dev/null <"/proc/$pid/environ" || true
+  config=${config:-$HOME/.claude}
+
+  record="$config/sessions/$pid.json"
+  [[ -r "$record" ]] || return 0
+
+  # Pids get reused, so a record left by an earlier process must not match.
+  stat=$(cat "/proc/$pid/stat" 2>/dev/null) || return 0
+  start=$(awk '{print $20}' <<<"${stat##*) }")
+  id=$(jq -r --arg start "$start" 'select((.procStart | tostring) == $start) | .sessionId // empty' "$record" 2>/dev/null) || return 0
+  [[ "$id" =~ ^[0-9a-fA-F-]+$ ]] || return 0
+
+  local -a transcripts
+  mapfile -t transcripts < <(compgen -G "$config/projects/*/$id.jsonl")
+  [[ ${#transcripts[@]} -gt 0 ]] || return 0
+  printf '%s\t%s\n' "$id" "$(readlink -f "${transcripts[0]}")"
+}
+
+# With several profiles, a Chromium browser launched without one can open its
+# profile picker instead of a window. Print the profile directory for a window
+# of class $1 whose argv is $2: a webapp's class ends in it, and any other
+# window gets the last used one, as nothing ties it to a profile from outside.
+browser_profile() {
+  local class=$1 argv=$2 config
+  if [[ "$class" =~ __.*-(Default|Profile_[0-9]+)$ ]]; then
+    echo "${BASH_REMATCH[1]/_/ }"
+    return 0
+  fi
+
+  case "$class" in
+    google-chrome) config="$HOME/.config/google-chrome" ;;
+    chromium) config="$HOME/.config/chromium" ;;
+    brave-browser) config="$HOME/.config/BraveSoftware/Brave-Browser" ;;
+    microsoft-edge) config="$HOME/.config/microsoft-edge" ;;
+    vivaldi-stable) config="$HOME/.config/vivaldi" ;;
+    *) return 0 ;;
+  esac
+  config=$(jq -r --arg default "$config" '
+    (map(select(startswith("--user-data-dir=")))[0] // "--user-data-dir=" + $default) | split("=")[1:] | join("=")
+  ' <<<"$argv")
+  jq -r '.profile.last_used // empty' "$config/Local State" 2>/dev/null || true
+}
+
+# Installed Omarchy web apps (Discord, Notion, WhatsApp, etc.) run as
+# Chrome/Edge app-mode windows, which share one process per browser+profile
+# just like ghostty's single-instance windows do — so raw argv capture can't
+# tell a webapp window apart from a plain browser window on the same pid.
+# Chrome's own window class already encodes the site's hostname (e.g.
+# "chrome-discord.com__channels_@me-Default"), and each installed webapp has
+# a .desktop file recording the exact URL it should relaunch with, so build
+# a hostname -> url map from those instead of trusting captured argv here.
+declare -A webapp_url_by_host=()
+for f in "$HOME/.local/share/applications"/*.desktop /usr/share/applications/*.desktop; do
+  [[ -f "$f" ]] || continue
+  exec_line=$(grep -m1 '^Exec=omarchy-launch-webapp ' "$f" 2>/dev/null) || continue
+  url=${exec_line#Exec=omarchy-launch-webapp }
+  url=${url%\"}
+  url=${url#\"}
+  host=${url#*://}
+  host=${host%%/*}
+  host_lc=$(tr '[:upper:]' '[:lower:]' <<<"$host")
+  [[ -n "$host_lc" ]] && webapp_url_by_host["$host_lc"]="$url"
+done
+
+# Resolve the actual default-browser binary (same logic omarchy-launch-webapp
+# uses) so restored webapp entries invoke it directly with --app=<url>,
+# instead of going through omarchy-launch-webapp -> uwsm-app -> systemd-run
+# --scope. That chain detaches the eventual browser process from whatever
+# Hyprland's exec_cmd launched (confirmed via the reparented process tree
+# and uwsm_app-daemon's systemd-run log line), which loses the "silent
+# workspace" placement — the browser ends up on the active workspace
+# instead of the one it was saved from.
+webapp_browser_bin=""
+# omarchy-cmd-default-browser sees through omarchy-browser.desktop, which only
+# routes links on to the real browser; xdg-settings stops at that entry.
+default_browser=$(omarchy-cmd-default-browser 2>/dev/null || xdg-settings get default-web-browser 2>/dev/null || true)
+case $default_browser in
+  google-chrome* | brave* | microsoft-edge* | opera* | vivaldi* | helium*) ;;
+  *) default_browser="chromium.desktop" ;;
+esac
+if [[ -n "$default_browser" ]]; then
+  desktop_candidates=()
+  for d in "$HOME/.local/share/applications" "$HOME/.nix-profile/share/applications" /usr/share/applications; do
+    [[ -f "$d/$default_browser" ]] && desktop_candidates+=("$d/$default_browser")
+  done
+  # sed exits nonzero if given zero files, so only call it when we found one
+  # — under set -e, a bare "sed ... | head -1" with no matching files (or,
+  # previously, one nonexistent candidate file mixed with a real one) killed
+  # the whole script right here, before the main loop ever ran.
+  if [[ ${#desktop_candidates[@]} -gt 0 ]]; then
+    webapp_browser_bin=$(sed -n 's/^Exec=\([^ ]*\).*/\1/p' "${desktop_candidates[@]}" | head -1)
+  fi
+fi
+
+entries="[]"
+
+while IFS=$'\t' read -r workspace class pid; do
+  [[ -z "$pid" ]] && continue
+
+  cmdline_file="/proc/$pid/cmdline"
+  [[ -r "$cmdline_file" ]] || continue
+
+  # cmdline is NUL-separated and NUL-terminated; drop the trailing empty
+  # element `tr`+`split` leaves behind.
+  argv_json=$(tr '\0' '\n' <"$cmdline_file" | jq -R -s 'split("\n") | .[:-1]') || continue
+  [[ "$argv_json" == "[]" ]] && continue
+
+  # Some processes (seen with msedge) rewrite their own argv into one
+  # space-joined string instead of proper NUL-separated argv elements, so
+  # the kernel reports it as a single argument. Detect that (one element,
+  # containing a space) and best-effort re-split it on whitespace.
+  if [[ "$(jq 'length' <<<"$argv_json")" -eq 1 ]]; then
+    single=$(jq -r '.[0]' <<<"$argv_json")
+    if [[ "$single" == *" "* ]]; then
+      argv_json=$(jq -R -s 'rtrimstr("\n") | split(" ") | map(select(length > 0))' <<<"$single")
+    fi
+  fi
+
+  # A browser first started in the background keeps --no-startup-window in its
+  # argv, which would make Restore start it without opening a window.
+  argv_json=$(jq -c 'map(select(. != "--no-startup-window"))' <<<"$argv_json")
+
+  # foot takes its command with or without -e, and options as "--flag=value" or
+  # "--flag value". Rewrite both to one form, without the folder it was started
+  # in, for the code below. A server window becomes an ordinary one, as
+  # relaunching the server would open nothing.
+  if [[ "$class" == "foot" || "$class" == "footclient" ]]; then
+    argv_json=$(jq -c '
+      def takes_value: IN("-c", "--config", "-o", "--override", "-f", "--font", "-t", "--term",
+        "-T", "--title", "-a", "--app-id", "--toplevel-tag", "--pty", "-D", "--working-directory",
+        "-w", "--window-size-pixels", "-W", "--window-size-chars", "-d", "--log-level", "-p", "--print-pid");
+      def parse($i; $options):
+        if $i >= length or (.[$i] | startswith("-") | not) then {options: $options, command: .[$i:]}
+        elif .[$i] | IN("-e", "--") then {options: $options, command: .[$i + 1:]}
+        elif .[$i] | takes_value then
+          parse($i + 2; if .[$i] | IN("-D", "--working-directory") then $options else $options + .[$i:$i + 2] end)
+        else
+          parse($i + 1; if .[$i] | test("^(-D|--working-directory=)") then $options else $options + [.[$i]] end)
+        end;
+      parse(1; []) as $parsed
+      | if any($parsed.options[]; test("^(-s|--server)")) then ["foot"]
+        else .[0:1] + $parsed.options + (if $parsed.command == [] then [] else ["-e"] + $parsed.command end) end
+    ' <<<"$argv_json")
+  fi
+
+  # For Ghostty and foot windows, a plain terminal's own argv only captures how the
+  # terminal was launched, not what's running inside it. Walk down to what's
+  # actually running and re-launch that with -e, unless it's just a shell,
+  # and reopen the terminal in the folder it is in now.
+  if [[ "$class" == "com.mitchellh.ghostty" || "$class" == "foot" || "$class" == "footclient" ]]; then
+    inner_pid=$(terminal_inner_pid "$pid")
+    if [[ "$inner_pid" != "$pid" ]]; then
+      cwd=$(readlink "/proc/$inner_pid/cwd" 2>/dev/null || true)
+      if [[ -n "$cwd" && -d "$cwd" ]]; then
+        argv_json=$(jq -c --arg cwd "$cwd" '
+          (index("-e") // length) as $end
+          | .[0:1]
+            + ["--working-directory=" + $cwd]
+            + (.[1:$end] | map(select(startswith("--working-directory=") | not)))
+            + .[$end:]
+        ' <<<"$argv_json")
+      fi
+
+      if ! is_plain_shell "$inner_pid"; then
+        inner_argv_json=$(tr '\0' '\n' 2>/dev/null <"/proc/$inner_pid/cmdline" | jq -R -s 'split("\n") | .[:-1]') || inner_argv_json="[]"
+        if [[ "$(jq 'length' <<<"$inner_argv_json")" -gt 0 ]]; then
+          argv_json=$(jq -c --argjson inner "$inner_argv_json" '
+            .[0:(index("-e") // length)] + ["-e"] + $inner
+          ' <<<"$argv_json")
+        fi
+      fi
+    fi
+  fi
+
+  class_lc=$(tr '[:upper:]' '[:lower:]' <<<"$class")
+  for host in "${!webapp_url_by_host[@]}"; do
+    if [[ "$class_lc" == *"$host"* ]] && [[ -n "$webapp_browser_bin" ]]; then
+      argv_json=$(jq -cn --arg bin "$webapp_browser_bin" --arg url "${webapp_url_by_host[$host]}" '[$bin, ("--app=" + $url)]')
+      break
+    fi
+  done
+
+  profile=$(browser_profile "$class" "$argv_json")
+  if [[ -n "$profile" ]]; then
+    argv_json=$(jq -c --arg profile "$profile" '
+      if any(startswith("--profile-directory=")) then . else . + ["--profile-directory=" + $profile] end
+    ' <<<"$argv_json")
+  fi
+
+  # Reopen a terminal running Claude Code in the conversation it has open. Only
+  # options known to be safe to repeat are kept: an opening prompt would
+  # otherwise be sent to the resumed conversation again.
+  transcript=""
+  session=$(claude_session "$(terminal_inner_pid "$pid")")
+  if [[ -n "$session" ]]; then
+    IFS=$'\t' read -r session_id transcript <<<"$session"
+    argv_json=$(jq -c --arg id "$session_id" '
+      def one: ["--permission-mode", "--model", "--effort", "--settings", "--agent", "--append-system-prompt"];
+      def many: ["--add-dir", "--mcp-config"];
+      def bare: ["--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--chrome", "--no-chrome", "--ide", "--verbose"];
+      def kept: reduce .[] as $arg ({out: [], values: "none"};
+        if ($arg | startswith("-")) then
+          ($arg | split("=")[0]) as $flag
+          | ($arg | contains("=")) as $inline
+          | if any(one[], many[], bare[]; . == $flag) then
+              .out += [$arg]
+              | .values = (if $inline or any(bare[]; . == $flag) then "none"
+                           elif any(one[]; . == $flag) then "one" else "many" end)
+            else .values = "none" end
+        elif .values == "one" then .out += [$arg] | .values = "none"
+        elif .values == "many" then .out += [$arg]
+        else . end) | .out;
+      ([to_entries[] | select(.value | split("/") | last == "claude") | .key] | last) as $at
+      | if $at == null then . else .[:$at + 1] + (.[$at + 1:] | kept) + ["--resume", $id] end
+    ' <<<"$argv_json")
+  fi
+
+  entries=$(jq -c --argjson entries "$entries" --argjson workspace "$workspace" --argjson argv "$argv_json" --arg class "$class" --arg transcript "$transcript" \
+    '$entries + [{workspace: $workspace, argv: $argv, class: $class} + (if $transcript == "" then {} else {transcript: $transcript} end)]' <<<null)
+done < <(hyprctl clients -j | jq -r '.[] | select(.workspace.id >= 1) | [.workspace.id, .class, .pid] | @tsv')
+
+if [[ "${1:-}" == "--print" ]]; then
+  echo "$entries"
+  exit 0
+fi
+
+# Check before touching the file, so saving an empty desktop can't replace a
+# good layout with nothing.
+count=$(jq 'length' <<<"$entries")
+if [[ "$count" -eq 0 ]]; then
+  omarchy-notification-send -u critical "Workspace layout" "Nothing to save - no windows found. Kept the previous layout."
+  exit 1
+fi
+
+mkdir -p "$STATE_DIR"
+tmp=$(mktemp "$STATE_DIR/.saved.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+jq '.' <<<"$entries" >"$tmp"
+if [[ -s "$OUT" ]]; then
+  cp "$OUT" "$PREVIOUS"
+fi
+mv "$tmp" "$OUT"
+
+omarchy-notification-send "Workspace layout" "Saved $count window(s)"

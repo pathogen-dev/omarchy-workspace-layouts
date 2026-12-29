@@ -1,0 +1,15 @@
+#!/bin/bash
+
+# omarchy:summary=Close every window on the normal workspaces (leaves special/scratch workspaces alone)
+set -euo pipefail
+
+addresses=$(hyprctl clients -j | jq -r '.[] | select(.workspace.id >= 1) | .address')
+
+count=0
+while IFS= read -r addr; do
+  [[ -z "$addr" ]] && continue
+  hyprctl dispatch "hl.dsp.window.close({ window = \"address:$addr\" })" >/dev/null
+  count=$((count + 1))
+done <<<"$addresses"
+
+omarchy-notification-send "Workspace layout" "Closed $count window(s)"

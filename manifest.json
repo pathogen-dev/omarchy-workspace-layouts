@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.pathogen-dev.workspace-layouts",
+  "name": "Workspace Layouts",
+  "version": "1.2.1",
+  "author": "Workspace Layouts contributors",
+  "license": "MIT",
+  "description": "Save, restore, and close your workspace window layout",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Workspace Layouts",
+    "description": "Save, restore, and close your workspace window layout",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
