@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.pathogen-dev.workspace-layouts",
   "name": "Workspace Layouts",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "author": "Workspace Layouts contributors",
   "license": "MIT",
   "description": "Save, restore, and close your workspace window layout",

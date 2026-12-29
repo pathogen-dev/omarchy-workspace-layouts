@@ -119,12 +119,10 @@ done
 
 # Resolve the actual default-browser binary (same logic omarchy-launch-webapp
 # uses) so restored webapp entries invoke it directly with --app=<url>,
-# instead of going through omarchy-launch-webapp -> uwsm-app -> systemd-run
-# --scope. That chain detaches the eventual browser process from whatever
-# Hyprland's exec_cmd launched (confirmed via the reparented process tree
-# and uwsm_app-daemon's systemd-run log line), which loses the "silent
-# workspace" placement — the browser ends up on the active workspace
-# instead of the one it was saved from.
+# instead of going through omarchy-launch-webapp, which starts the browser in
+# a scope of its own. That detaches it from whatever Hyprland's exec_cmd
+# launched, which loses the "silent workspace" placement: the browser ends up
+# on the active workspace instead of the one it was saved from.
 webapp_browser_bin=""
 # omarchy-cmd-default-browser sees through omarchy-browser.desktop, which only
 # routes links on to the real browser; xdg-settings stops at that entry.
@@ -293,6 +291,8 @@ trap 'rm -f "$tmp"' EXIT
 jq '.' <<<"$entries" >"$tmp"
 if [[ -s "$OUT" ]]; then
   cp "$OUT" "$PREVIOUS"
+  # Saved commands can hold something private; cp keeps an existing mode.
+  chmod 600 "$PREVIOUS"
 fi
 mv "$tmp" "$OUT"
 
