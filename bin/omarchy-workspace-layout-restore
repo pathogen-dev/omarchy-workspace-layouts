@@ -1,26 +1,92 @@
 #!/bin/bash
 
 # omarchy:summary=Reopen the apps and workspace placement saved by omarchy-workspace-layout-save
-# omarchy:args=[--dry-run]
+# omarchy:args=[--with-programs] [--plan | --dry-run | --approved <digest> | --yes]
+#
+# Nothing is launched without the commands having been shown first: a terminal
+# asks after listing them, and the bar widget lists them from --plan, then
+# passes back the digest of what it showed with --approved.
+#
+#   --with-programs  Also run what was running in terminals. Without it they
+#                    open as plain shells in their folders.
+#   --plan           Print the commands and their digest as JSON, and stop.
+#   --dry-run        Print the entries that would be opened, and stop.
+#   --approved       Launch only if the plan still has this digest.
+#   --yes            Launch without asking.
 set -euo pipefail
+umask 077
 
 STATE_DIR="$HOME/.local/state/omarchy/workspace-layouts"
 FILE="$STATE_DIR/saved.json"
 SAVE="$(dirname "$(readlink -f "$0")")/omarchy-workspace-layout-save"
+MAX_BYTES=65536
 
-if [[ ! -s "$FILE" ]] || [[ "$(jq 'length' "$FILE" 2>/dev/null || echo 0)" -eq 0 ]]; then
-  omarchy-notification-send -u critical "Workspace layout" "No saved layout to restore"
+programs=false
+mode=ask
+approved=""
+while (($# > 0)); do
+  case "$1" in
+    --with-programs) programs=true ;;
+    --plan) mode=plan ;;
+    --dry-run) mode=dry-run ;;
+    --yes) mode=yes ;;
+    --approved)
+      mode=approved
+      approved=${2:-}
+      shift
+      ;;
+    *)
+      echo "omarchy-workspace-layout-restore: unknown option: $1" >&2
+      exit 2
+      ;;
+  esac
+  (($# > 0)) && shift
+done
+
+fail() {
+  if [[ "$mode" == plan ]]; then
+    jq -cn --arg error "$1" '{error: $error}'
+  else
+    echo "$1" >&2
+    omarchy-notification-send -u critical "Workspace layout" "$1"
+  fi
   exit 1
+}
+
+if [[ ! -f "$FILE" || ! -s "$FILE" ]]; then
+  fail "No saved layout to restore"
 fi
 
 # A second click while the first restore is still opening windows would not
 # see them yet, and would open them again.
-exec 9>"$STATE_DIR/.restore.lock"
-flock -n 9 || exit 0
+if [[ "$mode" != plan && "$mode" != dry-run ]]; then
+  exec 9>"$STATE_DIR/.restore.lock"
+  flock -n 9 || exit 0
+fi
+
+# Read the file once, and no more of it than allowed. Everything below works on
+# this copy, so what is checked is what runs.
+content=$(head -c "$((MAX_BYTES + 1))" "$FILE" | tr -d '\0')
+if [[ "$(printf '%s' "$content" | wc -c)" -gt "$MAX_BYTES" ]]; then
+  fail "The saved layout is too large to be valid. Save it again."
+fi
+
+valid='
+  def text($max): type == "string" and length <= $max and (contains("\u0000") | not);
+  type == "array" and length >= 1 and length <= 200 and all(.[];
+    type == "object"
+    and (.workspace | type == "number" and . == floor and . >= 1 and . <= 2147483647)
+    and (.class == null or (.class | text(256)))
+    and (.argv | type == "array" and length >= 1 and length <= 512 and all(.[]; text(32768)) and .[0] != "")
+    and (.transcript == null or ((.transcript | text(4096) and startswith("/")) and (.argv | length > 2 and .[-2] == "--resume"))))
+'
+if ! printf '%s' "$content" | jq -s -e "length == 1 and (.[0] | $valid)" >/dev/null 2>&1; then
+  fail "The saved layout isn't valid, so nothing was opened. Save it again."
+fi
 
 # A Claude conversation can be cleaned up after it was saved, and resuming one
 # that's gone would just close the window. Start a new one there instead.
-saved=$(jq -c '.[]' "$FILE" | while IFS= read -r entry; do
+saved=$(jq -c '.[]' <<<"$content" | while IFS= read -r entry; do
   transcript=$(jq -r '.transcript // empty' <<<"$entry")
   if [[ -n "$transcript" && ! -f "$transcript" ]]; then
     entry=$(jq -c '.argv |= .[:-2] | del(.transcript)' <<<"$entry")
@@ -36,31 +102,91 @@ done | jq -c -s '.')
 # Claude windows match on their conversation first, on any workspace, so one is
 # never opened twice. What's left matches any other Claude window on the saved
 # workspace, which is likely the same one after a /clear.
+#
+# Without --with-programs, a terminal keeps only the options that say where and
+# as what it opens. Anything else could name a command, so it is dropped rather
+# than guessed at, and all terminals on a workspace count as alike.
+#
+# --gtk-single-instance is always dropped: several windows of one app each need
+# their own process, not one shared daemon that only honors the first launch.
 open_now=$("$SAVE" --print)
-missing=$(jq -c --argjson open "$open_now" '
+missing=$(jq -c --argjson open "$open_now" --argjson programs "$programs" '
+  def terminal: (.argv[0] | split("/") | last | ascii_downcase
+      | test("^(ghostty|foot|footclient|alacritty|kitty|wezterm|wezterm-gui|konsole|ptyxis|xterm|st|urxvt|gnome-terminal|kgx|rio|tilix|terminator)$"))
+    or ((.class // "") | test("^(com\\.mitchellh\\.ghostty|foot|footclient|Alacritty|kitty)$"));
+  def placement:
+    ["--working-directory", "--directory", "--app-id", "--class", "--title"] as $names
+    | . as $argv
+    | [$argv[0]] + [range(1; length) as $i
+        | $argv[$i] as $arg
+        | if any($names[]; . as $name | $arg | startswith($name + "=")) then $arg
+          elif IN($arg; $names[]) and $i + 1 < ($argv | length) and ($argv[$i + 1] | startswith("-") | not) then $arg, $argv[$i + 1]
+          else empty end];
+  def before_command: .[:(index("-e") // length)];
+  def prepare:
+    .argv |= map(select(startswith("--gtk-single-instance") | not))
+    | if $programs or (terminal | not) then . else .argv |= (before_command | placement) | del(.transcript) end;
   def command: if .transcript then .argv[:-2] else .argv end | .[(index("-e") // length):];
   def key: [.workspace, .class, command] | tojson;
-  [.[].transcript | values] as $wanted
+  map(prepare) as $saved
+  | ($open | map(prepare)) as $open
+  | [$saved[].transcript | values] as $wanted
   | [$open[].transcript | values] as $running
   | [$open[] | select(.transcript == null or (.transcript | IN($wanted[]) | not))] as $others
-  | reduce (.[] | select(.transcript == null or (.transcript | IN($running[]) | not))) as $entry (
+  | reduce ($saved[] | select(.transcript == null or (.transcript | IN($running[]) | not))) as $entry (
     {left: (reduce $others[] as $w ({}; .[$w | key] += 1)), missing: []};
     ($entry | key) as $k
     | if (.left[$k] // 0) > 0 then .left[$k] -= 1 else .missing += [$entry] end
   ) | .missing
 ' <<<"$saved")
 
-if [[ "${1:-}" == "--dry-run" ]]; then
+if [[ "$mode" == dry-run ]]; then
   jq '.' <<<"$missing"
   exit 0
 fi
 
-total=$(jq 'length' "$FILE")
+total=$(jq 'length' <<<"$saved")
 count=$(jq 'length' <<<"$missing")
+digest=$(printf '%s' "$missing" | sha256sum | cut -d' ' -f1)
+
+# The commands as they will run, quoted where a shell would need it. Control
+# and formatting characters are made visible, so none can hide part of one.
+shown=$(jq -c 'map({workspace, command: (.argv
+  | map(if test("^[A-Za-z0-9_@%+=:,./-]+$") then . else @sh end) | join(" ")
+  | gsub("[\\p{Cc}\\p{Cf}]"; "\ufffd"))})' <<<"$missing")
+
+if [[ "$mode" == plan ]]; then
+  jq -c --arg digest "$digest" --argjson total "$total" '{digest: $digest, total: $total, windows: .}' <<<"$shown"
+  exit 0
+fi
+
 if [[ "$count" -eq 0 ]]; then
   omarchy-notification-send "Workspace layout" "Everything is already open"
   exit 0
 fi
+
+case "$mode" in
+  approved)
+    if [[ "$approved" != "$digest" ]]; then
+      fail "Something changed since the commands were shown, so nothing was opened. Try Restore again."
+    fi
+    ;;
+  ask)
+    [[ -t 0 && -t 1 ]] || fail "Run this in a terminal to review the commands first, or pass --yes."
+    echo "These commands will be run:"
+    jq -r '.[] | "  [\(.workspace)] \(.command)"' <<<"$shown"
+    read -rp "Open $count window(s)? [y/N] " answer
+    [[ "$answer" == [yY]* ]] || exit 0
+    ;;
+esac
+
+# Everything sent to Hyprland is Lua source, so values go in as Lua strings:
+# quotes, backslashes and control characters become decimal byte escapes.
+lua_string() {
+  jq -Rs -r '"\"" + (explode | map(
+    if . < 32 or . == 127 or . == 34 or . == 92 then "\\" + ("00\(.)" | .[-3:]) else [.] | implode end
+  ) | join("")) + "\""' < <(printf '%s' "$1")
+}
 
 windows_of_class() {
   hyprctl clients -j | jq --arg class "$1" '[.[] | select(.class == $class)] | length'
@@ -75,22 +201,17 @@ drop_rules() {
 trap drop_rules EXIT
 
 launch() {
-  local entry=$1 workspace cmd lua_cmd
+  local entry=$1 workspace command
   workspace=$(jq -r '.workspace' <<<"$entry")
-  # Drop --gtk-single-instance: restoring several windows of the same app
-  # (several terminals, a specific --class, etc.) needs each one to be its
-  # own process, not relayed through one shared single-instance daemon that
-  # only honors the first launch's flags.
-  cmd=$(jq -r '.argv | map(select(startswith("--gtk-single-instance") | not)) | map(@sh) | join(" ")' <<<"$entry")
-  lua_cmd=$(jq -Rn -r --arg s "$cmd" '$s | @json')
-  hyprctl dispatch "hl.dsp.exec_cmd($lua_cmd, { workspace = \"$workspace silent\" })" >/dev/null
+  command=$(jq -r '.argv | map(@sh) | join(" ")' <<<"$entry")
+  hyprctl dispatch "hl.dsp.exec_cmd($(lua_string "$command"), { workspace = $(lua_string "$workspace silent") })" >/dev/null
   sleep 0.15
 }
 
 add_rule() {
-  local class=$1 workspace=$2 lua_class
-  lua_class=$(jq -Rn -r --arg s "$class" '$s | gsub("(?<c>[^A-Za-z0-9_-])"; "\\" + .c) | "^(" + . + ")$" | @json')
-  hyprctl eval "workspace_layout_rules = workspace_layout_rules or {}; table.insert(workspace_layout_rules, hl.window_rule({ match = { class = $lua_class }, workspace = \"$workspace silent\" }))" >/dev/null
+  local class=$1 workspace=$2 pattern
+  pattern=$(jq -Rs -r 'gsub("(?<c>[^A-Za-z0-9_-])"; "\\" + .c) | "^(" + . + ")$"' < <(printf '%s' "$class"))
+  hyprctl eval "workspace_layout_rules = workspace_layout_rules or {}; table.insert(workspace_layout_rules, hl.window_rule({ match = { class = $(lua_string "$pattern") }, workspace = $(lua_string "$workspace silent") }))" >/dev/null
 }
 
 # Many apps hand a launch to a copy of themselves that is already running, and

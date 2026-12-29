@@ -49,8 +49,17 @@ something has been saved.
     appears, or after 20 seconds. Terminals don't need it.
   - Windows of one app on different workspaces are opened in turn, as such a
     rule can only point to one workspace at a time.
-  - `omarchy-workspace-layout-restore --dry-run` prints what would be opened
-    without opening it.
+  - It lists the exact commands first and runs nothing until you choose
+    **Open**. If anything has changed by then, it opens nothing.
+  - **Reopen terminal programs** is off by default: terminals then open as plain
+    shells in their folders. Switch it on to also rerun what was running in
+    them, including Claude Code conversations. Check the list before opening,
+    as a command that was safe to run once may not be safe to run again.
+  - The saved layout is checked before use. If it's over 64 KiB or anything in
+    it isn't valid, nothing is opened.
+  - From a terminal, `omarchy-workspace-layout-restore` lists the commands and
+    asks. Add `--with-programs` to rerun terminal programs, `--yes` to skip the
+    question, or `--dry-run` to only print the entries.
 - **Close** closes every window on the normal (non-special) workspaces.
 
 ## Requirements
@@ -83,8 +92,9 @@ ln -s ~/.config/omarchy/plugins/io.github.pathogen-dev.workspace-layouts/bin/* ~
 ```
 
 The saved layout stays on your machine, in
-`~/.local/state/omarchy/workspace-layouts/`. It holds the full launch command
-of each window, including anything sensitive passed on a command line.
+`~/.local/state/omarchy/workspace-layouts/`, readable only by you. It holds the
+full launch command of each window, including anything sensitive passed on a
+command line, whether or not terminal programs are reopened.
 
 ## Remove
 

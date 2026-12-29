@@ -10,11 +10,12 @@ import qs.Commons as Commons
 // bulk-close every window (behind a confirm step, since it can't be undone).
 //
 // The popup also previews what's on disk — which workspaces were saved and
-// what runs on each — so Restore isn't a blind action.
+// what runs on each. Restore then lists the exact commands it would run, and
+// runs nothing until they're approved.
 //
-// The action list and the close-confirm view are two separate PopupCards
-// (only one open at a time), not one PopupCard resized in place between
-// them — matching how Tray.qml's manage/menu popups are split, and avoiding
+// The action list, the restore review and the close-confirm view are separate
+// PopupCards (only one open at a time), not one PopupCard resized in place
+// between them — matching how Tray.qml's manage/menu popups are split, and avoiding
 // resizing an already-open popup window.
 BarWidget {
   id: root
@@ -22,11 +23,26 @@ BarWidget {
 
   property bool popupOpen: false
   property bool confirmingClose: false
+  property bool reviewingRestore: false
+
+  // What `restore --plan` last printed: {digest, total, windows}, {error}, or
+  // null while it runs.
+  property var plan: null
+  readonly property var planWindows: plan && Array.isArray(plan.windows) ? plan.windows : []
+  readonly property string planText: !plan ? "Checking what's open…"
+    : plan.error ? String(plan.error)
+    : planWindows.length === 0 ? "Everything is already open."
+    : "These commands will be run:"
+
+  // Off unless switched on: whether Restore also reruns what was running in
+  // terminals, which could be anything.
+  property bool withPrograms: false
   property var savedEntries: []
 
   // The scripts ship inside the plugin, so they always match this version of it.
   readonly property string binDir: decodeURIComponent(String(Qt.resolvedUrl("bin")).replace(/^file:\/\//, ""))
   readonly property string savedPath: Quickshell.env("HOME") + "/.local/state/omarchy/workspace-layouts/saved.json"
+  readonly property string preferencesPath: Quickshell.env("HOME") + "/.local/state/omarchy/workspace-layouts/preferences.json"
   readonly property var savedGroups: buildGroups(savedEntries)
   readonly property bool hasSaved: savedEntries.length > 0
   readonly property string summaryText: hasSaved
@@ -37,10 +53,38 @@ BarWidget {
   function close() {
     popupOpen = false
     confirmingClose = false
+    reviewingRestore = false
   }
 
-  function runScript(name) {
-    root.bar.run("'" + (binDir + "/" + name).replace(/'/g, "'\\''") + "'")
+  function runScript(name, args) {
+    var words = [binDir + "/" + name].concat(args || [])
+    root.bar.run(words.map(function(word) { return "'" + String(word).replace(/'/g, "'\\''") + "'" }).join(" "))
+  }
+
+  function programArgs() {
+    return withPrograms ? ["--with-programs"] : []
+  }
+
+  function reviewRestore() {
+    plan = null
+    reviewingRestore = true
+    planProcess.running = false
+    planProcess.command = [binDir + "/omarchy-workspace-layout-restore", "--plan"].concat(programArgs())
+    planProcess.running = true
+  }
+
+  function setWithPrograms(enabled) {
+    withPrograms = enabled
+    preferencesFile.setText(JSON.stringify({ reopenTerminalPrograms: enabled }) + "\n")
+    reviewRestore()
+  }
+
+  function parsePlan(raw) {
+    try {
+      var data = JSON.parse(raw)
+      if (data && (data.error || (data.digest && Array.isArray(data.windows)))) return data
+    } catch (e) {}
+    return { error: "Couldn't read the saved layout." }
   }
 
   function plural(count, noun) {
@@ -124,6 +168,28 @@ BarWidget {
     onFileChanged: reload()
   }
 
+  FileView {
+    id: preferencesFile
+    path: root.preferencesPath
+    printErrors: false
+    atomicWrites: true
+    onLoaded: {
+      try {
+        root.withPrograms = JSON.parse(text()).reopenTerminalPrograms === true
+      } catch (e) {
+        root.withPrograms = false
+      }
+    }
+  }
+
+  Process {
+    id: planProcess
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: if (root.reviewingRestore) root.plan = root.parsePlan(text)
+    }
+  }
+
   BarIconButton {
     id: trigger
     anchors.fill: parent
@@ -132,8 +198,7 @@ BarWidget {
     tooltipText: root.hasSaved ? "Workspace layouts · " + root.summaryText : "Workspace layouts"
     onPressed: function(button) {
       if (root.popupOpen) {
-        root.popupOpen = false
-        root.confirmingClose = false
+        root.close()
       } else {
         root.popupOpen = true
       }
@@ -145,7 +210,7 @@ BarWidget {
     anchorItem: root
     bar: root.bar
     owner: root
-    open: root.popupOpen && !root.confirmingClose
+    open: root.popupOpen && !root.confirmingClose && !root.reviewingRestore
     contentWidth: menuPopup.fittedContentWidth(Style.space(268))
     contentHeight: menuPopup.fittedContentHeight(menuColumn.implicitHeight)
 
@@ -249,10 +314,7 @@ BarWidget {
         foreground: root.bar.foreground
         enabled: root.hasSaved
         opacity: enabled ? 1.0 : 0.4
-        onClicked: {
-          root.runScript("omarchy-workspace-layout-restore")
-          root.popupOpen = false
-        }
+        onClicked: root.reviewRestore()
       }
 
       PanelSeparator {
@@ -266,6 +328,143 @@ BarWidget {
         width: parent.width
         foreground: Commons.Color.urgent
         onClicked: root.confirmingClose = true
+      }
+    }
+  }
+
+  PopupCard {
+    id: reviewPopup
+    anchorItem: root
+    bar: root.bar
+    owner: root
+    open: root.popupOpen && root.reviewingRestore
+    contentWidth: reviewPopup.fittedContentWidth(Style.space(440))
+    contentHeight: reviewPopup.fittedContentHeight(reviewColumn.implicitHeight)
+
+    Column {
+      id: reviewColumn
+      anchors.fill: parent
+      spacing: Style.space(8)
+
+      Text {
+        textFormat: Text.PlainText
+        text: "Restore workspaces"
+        color: root.bar.foreground
+        font.family: root.bar.fontFamily
+        font.pixelSize: Style.font.body
+        font.bold: true
+      }
+
+      Text {
+        textFormat: Text.PlainText
+        width: parent.width
+        wrapMode: Text.WordWrap
+        text: root.planText
+        color: root.plan && root.plan.error ? Commons.Color.urgent : Qt.darker(root.bar.foreground, 1.4)
+        font.family: root.bar.fontFamily
+        font.pixelSize: Style.font.bodySmall
+      }
+
+      // Every command in full, scrolling when there's more than fits.
+      Flickable {
+        id: commandList
+        width: parent.width
+        height: Math.min(contentHeight, Style.space(260))
+        visible: root.planWindows.length > 0
+        contentWidth: width
+        contentHeight: commandColumn.implicitHeight
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+
+        Column {
+          id: commandColumn
+          width: commandList.width
+          spacing: Style.space(6)
+
+          Repeater {
+            model: root.planWindows
+
+            delegate: Row {
+              id: commandRow
+              required property var modelData
+              width: commandColumn.width
+              spacing: Style.space(9)
+
+              Text {
+                id: commandWorkspace
+                textFormat: Text.PlainText
+                text: String(commandRow.modelData.workspace)
+                color: root.bar.foreground
+                font.family: root.bar.fontFamily
+                font.pixelSize: Style.font.bodySmall
+                font.bold: true
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                width: commandRow.width - commandWorkspace.width - commandRow.spacing
+                wrapMode: Text.WrapAnywhere
+                text: String(commandRow.modelData.command)
+                color: Qt.darker(root.bar.foreground, 1.2)
+                font.family: root.bar.fontFamily
+                font.pixelSize: Style.font.bodySmall
+              }
+            }
+          }
+        }
+      }
+
+      Text {
+        textFormat: Text.PlainText
+        visible: commandList.visible && commandList.contentHeight > commandList.height
+        text: "Scroll to see every command"
+        color: Qt.darker(root.bar.foreground, 1.4)
+        font.family: root.bar.fontFamily
+        font.pixelSize: Style.font.caption
+        font.italic: true
+      }
+
+      Toggle {
+        width: parent.width
+        label: "Reopen terminal programs"
+        description: "Run what was running in each terminal again"
+        checked: root.withPrograms
+        foreground: root.bar.foreground
+        fontFamily: root.bar.fontFamily
+        titleSize: Style.font.body
+        onClicked: root.setWithPrograms(!root.withPrograms)
+      }
+
+      Item {
+        width: parent.width
+        height: reviewButtons.implicitHeight
+
+        Row {
+          id: reviewButtons
+          anchors.right: parent.right
+          spacing: Style.space(8)
+
+          Button {
+            text: "Cancel"
+            foreground: root.bar.foreground
+            onClicked: root.reviewingRestore = false
+          }
+
+          Button {
+            text: "Open"
+            iconText: "󰁯"
+            foreground: root.bar.foreground
+            bordered: true
+            enabled: root.planWindows.length > 0
+            opacity: enabled ? 1.0 : 0.4
+            onClicked: {
+              // The digest ties this to the commands listed above: if they
+              // would differ by now, the script opens nothing.
+              root.runScript("omarchy-workspace-layout-restore", ["--approved", root.plan.digest].concat(root.programArgs()))
+              root.close()
+            }
+          }
+        }
       }
     }
   }

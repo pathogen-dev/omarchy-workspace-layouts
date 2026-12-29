@@ -7,6 +7,10 @@
 # Restore uses it to see what is already open.
 set -euo pipefail
 
+# Saved commands can hold something private, so nothing here is ever created
+# readable by anyone else.
+umask 077
+
 STATE_DIR="$HOME/.local/state/omarchy/workspace-layouts"
 OUT="$STATE_DIR/saved.json"
 PREVIOUS="$STATE_DIR/saved.previous.json"
@@ -177,7 +181,7 @@ while IFS=$'\t' read -r workspace class pid; do
   # "--flag value". Rewrite both to one form, without the folder it was started
   # in, for the code below. A server window becomes an ordinary one, as
   # relaunching the server would open nothing.
-  if [[ "$class" == "foot" || "$class" == "footclient" ]]; then
+  if [[ "$(jq -r '.[0] | split("/") | last' <<<"$argv_json")" == @(foot|footclient) ]]; then
     argv_json=$(jq -c '
       def takes_value: IN("-c", "--config", "-o", "--override", "-f", "--font", "-t", "--term",
         "-T", "--title", "-a", "--app-id", "--toplevel-tag", "--pty", "-D", "--working-directory",
@@ -285,14 +289,22 @@ if [[ "$count" -eq 0 ]]; then
   exit 1
 fi
 
+# Restore refuses anything larger, so don't replace a good layout with it.
+if [[ "$(jq '.' <<<"$entries" | wc -c)" -gt 65536 ]]; then
+  omarchy-notification-send -u critical "Workspace layout" "This layout is too large to save. Kept the previous one."
+  exit 1
+fi
+
+# mktemp creates files private to their owner, and a rename keeps them so.
 mkdir -p "$STATE_DIR"
+chmod 700 "$STATE_DIR"
 tmp=$(mktemp "$STATE_DIR/.saved.XXXXXX")
-trap 'rm -f "$tmp"' EXIT
+tmp_previous=$(mktemp "$STATE_DIR/.previous.XXXXXX")
+trap 'rm -f "$tmp" "$tmp_previous"' EXIT
 jq '.' <<<"$entries" >"$tmp"
 if [[ -s "$OUT" ]]; then
-  cp "$OUT" "$PREVIOUS"
-  # Saved commands can hold something private; cp keeps an existing mode.
-  chmod 600 "$PREVIOUS"
+  cat "$OUT" >"$tmp_previous"
+  mv "$tmp_previous" "$PREVIOUS"
 fi
 mv "$tmp" "$OUT"
 
