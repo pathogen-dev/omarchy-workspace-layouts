@@ -5,15 +5,16 @@ import qs.Ui
 import qs.Commons
 import qs.Commons as Commons
 
-// A bar icon that opens a small popup menu with three actions: save the
-// current window/workspace layout, restore a previously saved one, and
-// bulk-close every window (behind a confirm step, since it can't be undone).
+// A bar icon that opens a small popup menu: save the current window/workspace
+// layout, restore a previously saved one, bulk-close every window, and the
+// actions of Omarchy's own System menu. Closing and every system action ask
+// for confirmation first.
 //
 // The popup also previews what's on disk — which workspaces were saved and
 // what runs on each. Restore then lists the exact commands it would run, and
 // runs nothing until they're approved.
 //
-// The action list, the restore review and the close-confirm view are separate
+// The action list, the restore review and the confirm view are separate
 // PopupCards (only one open at a time), not one PopupCard resized in place
 // between them — matching how Tray.qml's manage/menu popups are split, and avoiding
 // resizing an already-open popup window.
@@ -22,7 +23,10 @@ BarWidget {
   moduleName: "io.github.pathogen-dev.workspace-layouts"
 
   property bool popupOpen: false
-  property bool confirmingClose: false
+  property bool confirming: false
+  // The action being confirmed. Kept after the popup closes, so its text
+  // doesn't vanish while the card fades out.
+  property var pendingAction: closeAction
   property bool reviewingRestore: false
 
   // What `restore --plan` last printed: {digest, total, windows}, {error}, or
@@ -39,6 +43,41 @@ BarWidget {
   property bool withPrograms: false
   property var savedEntries: []
 
+  readonly property var closeAction: ({
+    id: "close", label: "Close Workspaces", icon: "󰅗", urgent: true,
+    title: "Close every window?", button: "Close",
+    body: "Every window on your workspaces will be closed. This can't be undone."
+  })
+
+  // Omarchy's System menu, without About and Snapshots: the same commands and
+  // icons as its omarchy-menu.jsonc.
+  readonly property var systemActions: [
+    { id: "screensaver", label: "Screensaver", icon: "󱄄", urgent: false, command: "omarchy-launch-screensaver force",
+      title: "Start the screensaver?", body: "It covers every display until you use the computer again.", button: "Start" },
+    { id: "lock", label: "Lock", icon: "", urgent: false, command: "omarchy-system-lock",
+      title: "Lock the computer?", body: "Your apps stay open. You'll need to unlock it to carry on.", button: "Lock" },
+    { id: "suspend", label: "Suspend", icon: "󰒲", urgent: false, command: "systemctl suspend",
+      title: "Suspend the computer?", body: "Your apps stay open, and it sleeps until you wake it.", button: "Suspend" },
+    { id: "hibernate", label: "Hibernate", icon: "󰤁", urgent: false, command: "systemctl hibernate",
+      title: "Hibernate the computer?", body: "Your apps are saved to disk, and it turns off until you start it again.", button: "Hibernate" },
+    { id: "logout", label: "Logout", icon: "󰍃", urgent: true, command: "omarchy-system logout",
+      title: "Log out?", body: "Every app will be closed. Unsaved work may be lost.", button: "Log out" },
+    { id: "reboot", label: "Reboot", icon: "󰜉", urgent: true, command: "omarchy-system reboot",
+      title: "Reboot the computer?", body: "Every app will be closed. Unsaved work may be lost.", button: "Reboot" },
+    { id: "firmware", label: "Reboot to BIOS", icon: "󰘚", urgent: true, command: "omarchy-system firmware",
+      title: "Reboot to the BIOS?", body: "Every app will be closed, and the computer restarts into its firmware setup. Unsaved work may be lost.", button: "Reboot" },
+    { id: "shutdown", label: "Shutdown", icon: "󰐥", urgent: true, command: "omarchy-system shutdown",
+      title: "Shut down the computer?", body: "Every app will be closed. Unsaved work may be lost.", button: "Shut down" }
+  ]
+
+  // Those not every machine can do, shown once availabilityProcess has printed
+  // their id. The conditions are the System menu's own.
+  readonly property var conditionalActions: ["suspend", "hibernate", "firmware"]
+  property var availableActions: []
+  readonly property var shownSystemActions: systemActions.filter(function(action) {
+    return conditionalActions.indexOf(action.id) === -1 || availableActions.indexOf(action.id) !== -1
+  })
+
   // The scripts ship inside the plugin, so they always match this version of it.
   readonly property string binDir: decodeURIComponent(String(Qt.resolvedUrl("bin")).replace(/^file:\/\//, ""))
   readonly property string savedPath: Quickshell.env("HOME") + "/.local/state/omarchy/workspace-layouts/saved.json"
@@ -52,8 +91,20 @@ BarWidget {
   // PopupCard's "owner" contract: outside-click dismissal routes here.
   function close() {
     popupOpen = false
-    confirmingClose = false
+    confirming = false
     reviewingRestore = false
+  }
+
+  function confirm(action) {
+    pendingAction = action
+    confirming = true
+  }
+
+  function runPending() {
+    var action = pendingAction
+    close()
+    if (action.id === "close") runScript("omarchy-workspace-layout-close")
+    else root.bar.run(action.command)
   }
 
   function runScript(name, args) {
@@ -156,7 +207,14 @@ BarWidget {
 
   // The file may not exist yet, and watchChanges can't watch a path into
   // being; reloading as the popup opens keeps the preview honest either way.
-  onPopupOpenChanged: if (popupOpen) savedFile.reload()
+  onPopupOpenChanged: {
+    if (!popupOpen) return
+    savedFile.reload()
+    availabilityProcess.running = true
+  }
+
+  // Also checked up front, so the menu opens at its full height.
+  Component.onCompleted: availabilityProcess.running = true
 
   FileView {
     id: savedFile
@@ -179,6 +237,21 @@ BarWidget {
       } catch (e) {
         root.withPrograms = false
       }
+    }
+  }
+
+  Process {
+    id: availabilityProcess
+    command: ["bash", "-lc", [
+      "if ! omarchy-sleep-disabled; then",
+      "  omarchy-toggle-enabled suspend-off || echo suspend",
+      "  omarchy-hibernation-available && echo hibernate",
+      "fi",
+      "[[ -d /sys/firmware/efi ]] && echo firmware"
+    ].join("\n")]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.availableActions = text.trim().split("\n")
     }
   }
 
@@ -210,124 +283,154 @@ BarWidget {
     anchorItem: root
     bar: root.bar
     owner: root
-    open: root.popupOpen && !root.confirmingClose && !root.reviewingRestore
+    open: root.popupOpen && !root.confirming && !root.reviewingRestore
     contentWidth: menuPopup.fittedContentWidth(Style.space(268))
     contentHeight: menuPopup.fittedContentHeight(menuColumn.implicitHeight)
 
-    Column {
-      id: menuColumn
+    // Scrolls on a screen too short for the whole menu.
+    Flickable {
+      id: menuScroll
       anchors.fill: parent
-      spacing: Style.space(6)
+      contentWidth: width
+      contentHeight: menuColumn.implicitHeight
+      interactive: contentHeight > height
+      clip: interactive
+      boundsBehavior: Flickable.StopAtBounds
 
-      Text {
-        textFormat: Text.PlainText
-        text: "Workspace layouts"
-        color: root.bar.foreground
-        font.family: root.bar.fontFamily
-        font.pixelSize: Style.font.body
-        font.bold: true
-      }
+      Column {
+        id: menuColumn
+        width: menuScroll.width
+        spacing: Style.space(6)
 
-      Text {
-        textFormat: Text.PlainText
-        width: parent.width
-        text: root.summaryText
-        color: Qt.darker(root.bar.foreground, 1.4)
-        font.family: root.bar.fontFamily
-        font.pixelSize: Style.font.caption
-        font.italic: !root.hasSaved
-        elide: Text.ElideRight
-      }
+        Text {
+          textFormat: Text.PlainText
+          text: "Workspace layouts"
+          color: root.bar.foreground
+          font.family: root.bar.fontFamily
+          font.pixelSize: Style.font.body
+          font.bold: true
+        }
 
-      Item {
-        width: parent.width
-        height: root.hasSaved ? Style.space(4) : 0
-      }
+        Text {
+          textFormat: Text.PlainText
+          width: parent.width
+          text: root.summaryText
+          color: Qt.darker(root.bar.foreground, 1.4)
+          font.family: root.bar.fontFamily
+          font.pixelSize: Style.font.caption
+          font.italic: !root.hasSaved
+          elide: Text.ElideRight
+        }
 
-      Repeater {
-        model: root.savedGroups
+        Item {
+          width: parent.width
+          height: root.hasSaved ? Style.space(4) : 0
+        }
 
-        delegate: Item {
-          required property var modelData
+        Repeater {
+          model: root.savedGroups
 
-          width: menuColumn.width
-          height: Style.space(21)
+          delegate: Item {
+            required property var modelData
 
-          Rectangle {
-            id: badge
-            anchors.verticalCenter: parent.verticalCenter
-            anchors.left: parent.left
-            width: Style.space(19)
-            height: Style.space(17)
-            radius: Math.max(2, Style.cornerRadius)
-            color: Util.alpha(root.bar.foreground, 0.08)
-            border.width: 1
-            border.color: Util.alpha(root.bar.foreground, 0.18)
+            width: menuColumn.width
+            height: Style.space(21)
+
+            Rectangle {
+              id: badge
+              anchors.verticalCenter: parent.verticalCenter
+              anchors.left: parent.left
+              width: Style.space(19)
+              height: Style.space(17)
+              radius: Math.max(2, Style.cornerRadius)
+              color: Util.alpha(root.bar.foreground, 0.08)
+              border.width: 1
+              border.color: Util.alpha(root.bar.foreground, 0.18)
+
+              Text {
+                textFormat: Text.PlainText
+                anchors.centerIn: parent
+                text: modelData.workspace
+                color: root.bar.foreground
+                font.family: root.bar.fontFamily
+                font.pixelSize: Style.font.caption
+                font.bold: true
+              }
+            }
 
             Text {
               textFormat: Text.PlainText
-              anchors.centerIn: parent
-              text: modelData.workspace
-              color: root.bar.foreground
+              anchors.verticalCenter: parent.verticalCenter
+              anchors.left: badge.right
+              anchors.leftMargin: Style.space(9)
+              anchors.right: parent.right
+              text: modelData.apps.join(" · ")
+              color: Qt.darker(root.bar.foreground, 1.2)
               font.family: root.bar.fontFamily
-              font.pixelSize: Style.font.caption
-              font.bold: true
+              font.pixelSize: Style.font.bodySmall
+              elide: Text.ElideRight
             }
           }
+        }
 
-          Text {
-            textFormat: Text.PlainText
-            anchors.verticalCenter: parent.verticalCenter
-            anchors.left: badge.right
-            anchors.leftMargin: Style.space(9)
-            anchors.right: parent.right
-            text: modelData.apps.join(" · ")
-            color: Qt.darker(root.bar.foreground, 1.2)
-            font.family: root.bar.fontFamily
-            font.pixelSize: Style.font.bodySmall
-            elide: Text.ElideRight
+        PanelSeparator {
+          foreground: root.bar.foreground
+        }
+
+        Button {
+          text: "Save Workspaces"
+          iconText: "󰆓"
+          leftAlign: true
+          width: parent.width
+          foreground: root.bar.foreground
+          onClicked: {
+            root.runScript("omarchy-workspace-layout-save")
+            root.popupOpen = false
           }
         }
-      }
 
-      PanelSeparator {
-        foreground: root.bar.foreground
-      }
-
-      Button {
-        text: "Save Workspaces"
-        iconText: "󰆓"
-        leftAlign: true
-        width: parent.width
-        foreground: root.bar.foreground
-        onClicked: {
-          root.runScript("omarchy-workspace-layout-save")
-          root.popupOpen = false
+        Button {
+          text: "Restore Workspaces"
+          iconText: "󰁯"
+          leftAlign: true
+          width: parent.width
+          foreground: root.bar.foreground
+          enabled: root.hasSaved
+          opacity: enabled ? 1.0 : 0.4
+          onClicked: root.reviewRestore()
         }
-      }
 
-      Button {
-        text: "Restore Workspaces"
-        iconText: "󰁯"
-        leftAlign: true
-        width: parent.width
-        foreground: root.bar.foreground
-        enabled: root.hasSaved
-        opacity: enabled ? 1.0 : 0.4
-        onClicked: root.reviewRestore()
-      }
+        PanelSeparator {
+          foreground: root.bar.foreground
+        }
 
-      PanelSeparator {
-        foreground: root.bar.foreground
-      }
+        Button {
+          text: root.closeAction.label
+          iconText: root.closeAction.icon
+          leftAlign: true
+          width: parent.width
+          foreground: Commons.Color.urgent
+          onClicked: root.confirm(root.closeAction)
+        }
 
-      Button {
-        text: "Close Workspaces"
-        iconText: "󰅗"
-        leftAlign: true
-        width: parent.width
-        foreground: Commons.Color.urgent
-        onClicked: root.confirmingClose = true
+        PanelSeparator {
+          foreground: root.bar.foreground
+        }
+
+        Repeater {
+          model: root.shownSystemActions
+
+          delegate: Button {
+            required property var modelData
+
+            text: modelData.label
+            iconText: modelData.icon
+            leftAlign: true
+            width: menuColumn.width
+            foreground: root.bar.foreground
+            onClicked: root.confirm(modelData)
+          }
+        }
       }
     }
   }
@@ -474,7 +577,7 @@ BarWidget {
     anchorItem: root
     bar: root.bar
     owner: root
-    open: root.popupOpen && root.confirmingClose
+    open: root.popupOpen && root.confirming
     contentWidth: confirmPopup.fittedContentWidth(Style.space(268))
     contentHeight: confirmPopup.fittedContentHeight(confirmColumn.implicitHeight)
 
@@ -489,8 +592,8 @@ BarWidget {
         Text {
           textFormat: Text.PlainText
           anchors.verticalCenter: parent.verticalCenter
-          text: "󰀪"
-          color: Commons.Color.urgent
+          text: root.pendingAction.urgent ? "󰀪" : root.pendingAction.icon
+          color: root.pendingAction.urgent ? Commons.Color.urgent : root.bar.foreground
           font.family: root.bar.fontFamily
           font.pixelSize: Style.font.icon
         }
@@ -498,7 +601,7 @@ BarWidget {
         Text {
           textFormat: Text.PlainText
           anchors.verticalCenter: parent.verticalCenter
-          text: "Close every window?"
+          text: root.pendingAction.title
           color: root.bar.foreground
           font.family: root.bar.fontFamily
           font.pixelSize: Style.font.body
@@ -510,7 +613,7 @@ BarWidget {
         textFormat: Text.PlainText
         width: parent.width
         wrapMode: Text.WordWrap
-        text: "Every window on your workspaces will be closed. This can't be undone."
+        text: root.pendingAction.body
         color: Qt.darker(root.bar.foreground, 1.4)
         font.family: root.bar.fontFamily
         font.pixelSize: Style.font.bodySmall
@@ -531,19 +634,15 @@ BarWidget {
           Button {
             text: "Cancel"
             foreground: root.bar.foreground
-            onClicked: root.confirmingClose = false
+            onClicked: root.confirming = false
           }
 
           Button {
-            text: "Close"
-            iconText: "󰅗"
-            foreground: Commons.Color.urgent
+            text: root.pendingAction.button
+            iconText: root.pendingAction.icon
+            foreground: root.pendingAction.urgent ? Commons.Color.urgent : root.bar.foreground
             bordered: true
-            onClicked: {
-              root.confirmingClose = false
-              root.popupOpen = false
-              root.runScript("omarchy-workspace-layout-close")
-            }
+            onClicked: root.runPending()
           }
         }
       }

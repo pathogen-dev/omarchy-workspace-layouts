@@ -2,10 +2,11 @@
 
 An Omarchy shell (Quickshell) bar plugin that saves, restores, and closes your
 Hyprland workspace window layout — a "windows" icon in the bar with a popup
-menu: **Save Workspaces**, **Restore Workspaces**, **Close Workspaces**
-(behind a confirm step, since it bulk-closes windows).
+menu: **Save Workspaces**, **Restore Workspaces** and **Close Workspaces**, with
+the actions of Omarchy's System menu below them. Closing and every system action
+ask for confirmation first.
 
-![The menu with a saved layout, and the list of commands shown before restoring it](preview.png)
+![The menu with a saved layout, the list of commands shown before restoring it, and the question asked before shutting down](preview.png)
 
 The popup also previews the saved layout — one row per workspace listing what
 runs on it — so **Restore** isn't a blind action, and it's disabled until
@@ -61,6 +62,10 @@ something has been saved.
     asks. Add `--with-programs` to rerun terminal programs, `--yes` to skip the
     question, or `--dry-run` to only print the entries.
 - **Close** closes every window on the normal (non-special) workspaces.
+- **Screensaver, Lock, Suspend, Hibernate, Logout, Reboot, Reboot to BIOS and
+  Shutdown** run the same commands as Omarchy's System menu. Suspend, Hibernate
+  and Reboot to BIOS only show on machines that support them. They don't save
+  the layout: choose **Save Workspaces** first to restore it afterwards.
 
 ## Requirements
 
@@ -137,6 +142,11 @@ rm -r ~/.local/state/omarchy/workspace-layouts
 
 A personal project, shared as is. Issues and pull requests may go unanswered;
 forks are welcome.
+
+## About
+
+By [pathogen-dev](https://github.com/pathogen-dev) and Claude, Anthropic's AI
+assistant.
 
 ## License
 
